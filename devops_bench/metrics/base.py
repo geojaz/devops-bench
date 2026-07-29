@@ -58,7 +58,7 @@ class MetricScore:
     """
 
     name: str
-    score: float | None
+    score: float | bool | None
     success: bool | None = None
     reason: str | None = None
 
