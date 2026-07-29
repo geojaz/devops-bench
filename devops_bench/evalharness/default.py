@@ -53,7 +53,7 @@ from devops_bench.evalharness.scenario import (
     pick_free_port,
 )
 from devops_bench.tasks import Task
-from devops_bench.verification import VerificationSpec
+from devops_bench.verification import VerificationEntry, VerifierAgent, parse_entries
 
 __all__ = ["DefaultEvalHarness"]
 
@@ -367,6 +367,11 @@ class DefaultEvalHarness(Harness):
     ) -> Any:
         """Walk a nested spec and substitute placeholders in every string leaf.
 
+        Substitution runs before parsing because a template string like
+        ``{{NAMESPACE}}`` is not a valid value for a typed field, so
+        placeholders are resolved on the raw payload before the caller parses
+        it into a typed structure.
+
         Args:
             spec: An opaque chaos / verification spec value (mapping, list,
                 scalar, or ``None``).
@@ -379,8 +384,6 @@ class DefaultEvalHarness(Harness):
             A new structure with placeholders resolved. ``None`` round-trips
             unchanged so a missing spec stays missing.
         """
-        if spec is None:
-            return None
         if isinstance(spec, str):
             return self.replace_placeholders(spec, cluster_name, target_deployment, namespace)
         if isinstance(spec, list):
@@ -427,98 +430,56 @@ class DefaultEvalHarness(Harness):
         entries = resolved if isinstance(resolved, list) else [resolved]
         return [ChaosSpec.model_validate(entry) for entry in entries if entry]
 
-    def _build_verification_mapping(
+    def _run_verification(
         self,
-        raw: Any,
-        cluster_name: str,
-        target_deployment: str | None = None,
-        namespace: str | None = None,
-    ) -> tuple[dict[str, Any], list[dict[str, str]]]:
-        """Build a name-keyed verification mapping the chaos seam consumes.
+        entries: list[VerificationEntry],
+        timeout_sec: float = VERIFICATION_TIMEOUT_SEC,
+    ) -> list[dict[str, Any]]:
+        """Evaluate every entry against the live cluster after the agent finishes.
 
-        Canonical authoring shape is a list of wrapped entries::
-
-            verification_spec:
-              - name: "Planned Load Spike Verification"
-                spec:
-                  type: parallel
-                  checks: [...]
-
-        ``name`` is the cross-reference key the chaos ``verify:`` field
-        resolves against; ``spec`` carries the typed verification node. When no
-        ``spec`` key is present the entry mapping itself is accepted as the
-        node. Every authoring failure is **surfaced** — both warn-logged and
-        accumulated into the returned ``errors`` list so the harness can
-        record it on the run result, instead of silently dropping a
-        verification (which would make a typo'd cross-reference invisible to
-        the operator).
+        Every entry runs, unconditionally, whether or not a chaos fault
+        references it. One entry that raises is recorded as a failure and the
+        rest still run, matching how the metrics pipeline isolates a failing
+        evaluator.
 
         Args:
-            raw: The task's ``verification_spec`` blob.
-            cluster_name: Active cluster name for placeholder substitution.
-            target_deployment: Optional target deployment name override.
-            namespace: Optional namespace override.
+            entries: The task's parsed verification entries.
+            timeout_sec: Per-entry budget for converging entries.
 
         Returns:
-            A pair ``(mapping, errors)``:
-
-            * ``mapping`` — ``{name -> parsed VerificationSpec}``.
-            * ``errors`` — one ``{"name", "reason"}`` entry per authoring
-              failure (a non-mapping entry, a missing ``name``, a JSON
-              parse failure on a string blob, or a ``VerificationSpec``
-              validation failure). Empty when every entry parsed.
+            One raw mapping per entry, in declaration order, carrying the
+            scoring vocabulary alongside the outcome. This is the exact shape
+            :func:`devops_bench.verification.rollup.rollup` consumes.
         """
-        if not raw:
-            return {}, []
+        agent = VerifierAgent()
+        report: list[dict[str, Any]] = []
 
-        errors: list[dict[str, str]] = []
-        resolved = self._resolve_spec_placeholders(raw, cluster_name, target_deployment, namespace)
-        if isinstance(resolved, str):
+        for entry in entries:
             try:
-                resolved = json.loads(resolved)
-            except json.JSONDecodeError as exc:
-                _log.warning("could not parse verification_spec JSON string: %s", exc)
-                errors.append({"name": "<root>", "reason": f"json parse: {exc}"})
-                return {}, errors
-        entries = resolved if isinstance(resolved, list) else [resolved]
+                result = agent.run_entry(entry, timeout_sec=timeout_sec)
+                success = result.success
+                reason = result.reason
+                elapsed = result.elapsed_time
+                children = [child.model_dump() for child in result.children]
+            except Exception as exc:  # noqa: BLE001 - one entry must not abort the rest
+                _log.exception("verification entry %r failed to evaluate", entry.name)
+                success, reason, elapsed, children = False, f"evaluation error: {exc}", 0.0, []
 
-        mapping: dict[str, Any] = {}
-        for index, entry in enumerate(entries):
-            if not isinstance(entry, dict):
-                msg = (
-                    f"verification_spec entry [{index}] must be a mapping, "
-                    f"got {type(entry).__name__}"
-                )
-                _log.warning(msg)
-                errors.append({"name": f"<index {index}>", "reason": msg})
-                continue
-            name = entry.get("name")
-            if not name:
-                msg = f"verification_spec entry [{index}] missing required ``name`` key"
-                _log.warning(msg)
-                errors.append({"name": f"<index {index}>", "reason": msg})
-                continue
-            if name in mapping:
-                msg = (
-                    f"verification_spec entry [{index}] has a duplicate name {name!r}; "
-                    "names must be unique so a chaos ``verify`` reference is unambiguous"
-                )
-                _log.warning(msg)
-                errors.append({"name": str(name), "reason": msg})
-                continue
-            # Canonical shape ``{name, spec: <typed-node>}``; an entry without
-            # a ``spec`` key is itself treated as the typed node.
-            node = entry.get("spec") if "spec" in entry else entry
-            try:
-                mapping[name] = VerificationSpec(node)
-            except Exception as exc:  # noqa: BLE001 - surface every failure
-                _log.warning(
-                    "verification entry %r failed to validate; skipping: %s",
-                    name,
-                    exc,
-                )
-                errors.append({"name": str(name), "reason": str(exc)})
-        return mapping, errors
+            report.append(
+                {
+                    "name": entry.name,
+                    "role": entry.role,
+                    "severity": entry.severity,
+                    "weight": entry.weight,
+                    "mode": entry.resolved_mode,
+                    "success": success,
+                    "reason": reason,
+                    "elapsed_time": elapsed,
+                    "children": children,
+                }
+            )
+
+        return report
 
     # -- scenario (background chaos) --------------------------------------
 
@@ -731,9 +692,19 @@ class DefaultEvalHarness(Harness):
             chaos_specs = self._parse_chaos_specs(
                 task.chaos_spec, active_cluster_name, target_dep, ns
             )
-            verification_mapping, verification_parse_errors = self._build_verification_mapping(
-                task.verification_spec, active_cluster_name, target_dep, ns
+            entries, verification_parse_errors = parse_entries(
+                self._resolve_spec_placeholders(
+                    task.verification_spec, active_cluster_name, target_dep, ns
+                )
             )
+            if verification_parse_errors:
+                _log.warning(
+                    "%d verification entry/entries failed to parse and will not be "
+                    "scored, which lowers the objective denominator: %s",
+                    len(verification_parse_errors),
+                    verification_parse_errors,
+                )
+            verification_mapping = {entry.name: entry for entry in entries}
 
             # Hand the background scenario its own context with an isolated
             # env dict so its in-thread env mutations never touch the context
@@ -783,6 +754,8 @@ class DefaultEvalHarness(Harness):
 
             chaos_report, perf_report = self._drain_scenario(scenario_manager, scenario_thread)
 
+            verification_report = self._run_verification(entries)
+
             result = self._build_success_record(
                 task=task,
                 prompt=prompt,
@@ -791,6 +764,7 @@ class DefaultEvalHarness(Harness):
                 chaos_report=chaos_report,
                 perf_report=perf_report,
                 verification_parse_errors=verification_parse_errors,
+                verification_report=verification_report,
             )
             _log.info("agent response for %s:\n%s", task.name, result["output"])
         except Exception as exc:  # noqa: BLE001 - surface every task failure
@@ -828,6 +802,7 @@ class DefaultEvalHarness(Harness):
         chaos_report: dict[str, Any],
         perf_report: dict[str, Any],
         verification_parse_errors: list[dict[str, str]] | None = None,
+        verification_report: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Shape a typed :class:`AgentResult` + reports into the on-disk schema.
 
@@ -876,6 +851,7 @@ class DefaultEvalHarness(Harness):
                 "chaos_report": chaos_report,
                 "perf_report": perf_report,
                 "verification_parse_errors": list(verification_parse_errors or []),
+                "verification_report": list(verification_report or []),
             }
         )
         return record
@@ -921,6 +897,7 @@ class DefaultEvalHarness(Harness):
                 # A failed run never promotes, even on a vetted task.
                 "validated": False,
                 "verification_parse_errors": list(verification_parse_errors or []),
+                "verification_report": [],
             }
         )
         return record
@@ -966,6 +943,7 @@ class DefaultEvalHarness(Harness):
                 "skills": list(self._granted_skill_paths),
             },
             "verification_parse_errors": [],
+            "verification_report": [],
             # Generation-only tasks have no cluster, so the OutcomeValidity judge
             # must not penalize them for "not applying". This holds both when the
             # task declares ``deployer: noop`` and when ``BENCH_NO_INFRA`` skips

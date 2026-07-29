@@ -41,7 +41,7 @@ from devops_bench.chaos.faults.generate_load import (
 from devops_bench.core import get_logger
 from devops_bench.core.context import RunContext
 from devops_bench.k8s import get_resource, poll_until
-from devops_bench.verification import VerifierAgent
+from devops_bench.verification import VerificationEntry, VerifierAgent
 
 __all__ = ["ScenarioManager", "VERIFICATION_TIMEOUT_SEC", "pick_free_port"]
 
@@ -117,14 +117,14 @@ class ScenarioManager:
         self,
         target_deployment: str,
         namespace: str,
-        verification_mapping: dict[str, Any] | None = None,
+        verification_mapping: dict[str, VerificationEntry] | None = None,
         *,
         skip_port_forward: bool = False,
         local_port: int | None = None,
     ) -> None:
         self.target_deployment = target_deployment
         self.namespace = namespace
-        self.verification_mapping: dict[str, Any] = dict(verification_mapping or {})
+        self.verification_mapping: dict[str, VerificationEntry] = dict(verification_mapping or {})
         self.skip_port_forward = skip_port_forward
         # Per-run local port for the fault's port-forward; None keeps the
         # fault's default. Parallel runs pass a free port to avoid contention.
@@ -404,8 +404,8 @@ class ScenarioManager:
         """
         if not verify_ref:
             return None
-        node = self.verification_mapping.get(verify_ref)
-        if node is None:
+        entry = self.verification_mapping.get(verify_ref)
+        if entry is None:
             known = sorted(self.verification_mapping.keys())
             reason = (
                 f"chaos verify reference {verify_ref!r} not found in "
@@ -426,7 +426,7 @@ class ScenarioManager:
                     "known_references": known,
                 }
             return None
-        return node
+        return entry.check
 
     def get_reports(self) -> tuple[dict[str, Any], dict[str, Any]]:
         """Return the aggregated chaos and performance reports.

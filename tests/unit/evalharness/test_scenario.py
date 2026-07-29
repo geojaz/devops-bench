@@ -24,6 +24,7 @@ or a real LLM.
 from __future__ import annotations
 
 import threading
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -213,6 +214,7 @@ def test_scenario_resolves_verify_against_mapping() -> None:
     """The chaos ``verify`` key is looked up in the harness-supplied mapping."""
     spec = _build_spec(verify_key="planned-verify")
     verification_node = object()  # opaque stand-in; VerifierAgent is mocked
+    verification_entry = SimpleNamespace(check=verification_node)
 
     fake_result = VerificationResult(success=True, elapsed_time=2.5, reason="all good")
 
@@ -230,14 +232,14 @@ def test_scenario_resolves_verify_against_mapping() -> None:
         manager = ScenarioManager(
             target_deployment="dep",
             namespace="ns",
-            verification_mapping={"planned-verify": verification_node},
+            verification_mapping={"planned-verify": verification_entry},
             skip_port_forward=True,
         )
         manager.run_chaos_and_verification(spec, _build_ctx())
 
-    # The mapping value (not a list-scanned dict) flowed straight to the
-    # VerifierAgent — the lookup is O(1) and never imports verification on the
-    # chaos side.
+    # The mapping value's ``check`` (not a list-scanned dict) flowed straight
+    # to the VerifierAgent: the lookup is O(1) and never imports verification
+    # on the chaos side.
     mock_wait.assert_called_once_with(verification_node, timeout_sec=120)
 
     chaos_report, perf_report = manager.get_reports()

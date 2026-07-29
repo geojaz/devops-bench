@@ -24,9 +24,11 @@ import behavior.
 from __future__ import annotations
 
 import importlib
+import logging
 import threading
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -36,6 +38,7 @@ from devops_bench.core import ConfigError, MissingDependencyError
 from devops_bench.evalharness import default as harness_default
 from devops_bench.evalharness.default import DefaultEvalHarness
 from devops_bench.tasks import Task
+from devops_bench.verification.base import VerificationResult
 
 
 @pytest.fixture
@@ -293,6 +296,59 @@ def test_run_one_collects_files_the_agent_writes_to_its_workspace(
         AGENTS._items.pop("fake-workspace-writer", None)  # noqa: SLF001
 
 
+def test_run_one_warns_when_a_verification_entry_fails_to_parse(
+    isolated_env: None, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A typo'd verification entry logs a warning instead of vanishing silently.
+
+    Regression test: parse errors used to be recorded on the record but never
+    logged, so a task whose objective count silently dropped left no trace
+    anywhere except a key buried in results.json.
+    """
+    AGENTS.register("fake-workspace-writer-parse-warn")(_WorkspaceWritingAgent)
+    try:
+        harness = DefaultEvalHarness(
+            project_id="p",
+            cluster_name="c",
+            agent_type="fake-workspace-writer-parse-warn",
+            no_infra=True,
+        )
+        task = Task.from_dict(
+            {
+                "task_id": "t",
+                "name": "demo",
+                "prompt": "p",
+                "verification_spec": [
+                    {
+                        "name": "web-ready",
+                        "role": "objective",
+                        "check": {"type": "pod_healthy", "selector": "app=web"},
+                    },
+                    {
+                        "name": "bad-entry",
+                        "role": "objective",
+                        "check": {"type": "no-such-type"},
+                    },
+                ],
+            }
+        )
+        run_dir = tmp_path / "run_1"
+        run_dir.mkdir()
+        ok = VerificationResult(success=True, elapsed_time=0.0, reason="fine")
+
+        with (
+            caplog.at_level(logging.WARNING),
+            patch("devops_bench.evalharness.default.VerifierAgent.run_entry", return_value=ok),
+        ):
+            record = harness._run_one(task, run_dir)  # noqa: SLF001
+
+        assert record["status"] == "success"
+        assert any("failed to parse" in message for message in caplog.messages)
+        assert "bad-entry" in caplog.text
+    finally:
+        AGENTS._items.pop("fake-workspace-writer-parse-warn", None)  # noqa: SLF001
+
+
 def test_ensure_builtin_agents_swallows_only_import_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -430,6 +486,7 @@ _RESULTS_JSON_REQUIRED_KEYS: frozenset[str] = frozenset(
         "documentation",
         "capabilities_granted",
         "verification_parse_errors",
+        "verification_report",
         "generation_only",
         "validated",
     }
@@ -446,7 +503,13 @@ def _stub_task() -> Task:
             "expected_output": "exp",
             "retrieval_context": ["doc-a"],
             "chaos_spec": {"chaos": "yes"},
-            "verification_spec": {"verify": "yes"},
+            "verification_spec": [
+                {
+                    "name": "v1",
+                    "role": "objective",
+                    "check": {"type": "pod_healthy", "selector": "app=web"},
+                }
+            ],
         }
     )
 
