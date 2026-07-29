@@ -30,8 +30,11 @@ from typing import Any
 
 from devops_bench.verification.base import BaseVerifier, VerificationResult
 from devops_bench.verification.spec import (
+    AnySpec,
+    NoneSpec,
     ParallelSpec,
     SequenceSpec,
+    VerificationEntry,
     VerificationSpec,
 )
 
@@ -102,21 +105,51 @@ class VerifierAgent:
         deadline = time.monotonic() + timeout_sec
         return self._run(node, deadline)
 
-    def _run(self, node: Any, deadline: float) -> VerificationResult:
+    def run_entry(self, entry: VerificationEntry, timeout_sec: float = 120) -> VerificationResult:
+        """Evaluate one entry's check subtree under the entry's resolved mode.
+
+        ``converge`` polls the whole subtree against a shared deadline, which is
+        what an objective wants: the agent is working toward the state and the
+        check should wait for it. ``assert`` evaluates once with a zero budget,
+        which is what a safeguard wants: a violation that has already happened
+        will not heal, and polling one would only waste the run's time.
+
+        Args:
+            entry: The parsed entry to evaluate.
+            timeout_sec: Total budget for a converging entry. Ignored under
+                ``assert``.
+
+        Returns:
+            The subtree's result, including per-child results.
+        """
+        single_shot = entry.resolved_mode == "assert"
+        deadline = time.monotonic() + (0.0 if single_shot else timeout_sec)
+        return self._run(entry.check, deadline, single_shot=single_shot)
+
+    def _run(self, node: Any, deadline: float, *, single_shot: bool = False) -> VerificationResult:
         """Dispatch a node against the shared deadline."""
         if isinstance(node, SequenceSpec):
-            return self._run_sequence(node, deadline)
+            return self._run_sequence(node, deadline, single_shot=single_shot)
         if isinstance(node, ParallelSpec):
-            return self._run_parallel(node, deadline)
-        return self._run_leaf(node, deadline)
+            return self._run_parallel(node, deadline, single_shot=single_shot)
+        if isinstance(node, AnySpec):
+            return self._run_any(node, deadline, single_shot=single_shot)
+        if isinstance(node, NoneSpec):
+            return self._run_none(node, deadline, single_shot=single_shot)
+        return self._run_leaf(node, deadline, single_shot=single_shot)
 
-    def _run_leaf(self, node: Any, deadline: float) -> VerificationResult:
+    def _run_leaf(
+        self, node: Any, deadline: float, *, single_shot: bool = False
+    ) -> VerificationResult:
         """Run a leaf verifier with whatever budget remains on the deadline.
 
         Short-circuits when the remaining budget is below
         :data:`_MIN_LEAF_BUDGET_SECONDS` so we never issue a useless
-        sub-second ``kubectl wait`` at the tail of the deadline.
+        sub-second ``kubectl wait`` at the tail of the deadline. ``single_shot``
+        bypasses that guard and evaluates once with a zero budget instead.
         """
+        if single_shot:
+            return node.verify(0.0)
         remaining = deadline - time.monotonic()
         if remaining < _MIN_LEAF_BUDGET_SECONDS:
             return _failed(node, "deadline exhausted before evaluation")
@@ -135,7 +168,9 @@ class VerifierAgent:
             children.append(_failed(rest, reason))
             reasons.append(f"[{j}] skipped")
 
-    def _run_sequence(self, node: SequenceSpec, deadline: float) -> VerificationResult:
+    def _run_sequence(
+        self, node: SequenceSpec, deadline: float, *, single_shot: bool = False
+    ) -> VerificationResult:
         """Run children in order; stop and skip the rest on the first failure.
 
         Both a hit deadline and a failed step halt the walk immediately and
@@ -148,11 +183,11 @@ class VerifierAgent:
         reasons: list[str] = []
         ok = True
         for i, child in enumerate(node.checks):
-            if time.monotonic() >= deadline:
+            if not single_shot and time.monotonic() >= deadline:
                 ok = False
                 self._skip_rest(node.checks, i, "deadline exhausted", children, reasons)
                 break
-            res = self._run(child, deadline)
+            res = self._run(child, deadline, single_shot=single_shot)
             children.append(res)
             if not res.success:
                 ok = False
@@ -168,7 +203,71 @@ class VerifierAgent:
             children=children,
         )
 
-    def _run_parallel(self, node: ParallelSpec, deadline: float) -> VerificationResult:
+    def _run_any(
+        self, node: AnySpec, deadline: float, *, single_shot: bool = False
+    ) -> VerificationResult:
+        """Evaluate members in order, stopping at the first success."""
+        start = time.monotonic()
+        children: list[VerificationResult] = []
+        reasons: list[str] = []
+        ok = False
+
+        for i, child in enumerate(node.checks):
+            if not single_shot and time.monotonic() >= deadline:
+                self._skip_rest(node.checks, i, "deadline exhausted", children, reasons)
+                break
+            res = self._run(child, deadline, single_shot=single_shot)
+            children.append(res)
+            if res.success:
+                ok = True
+                reasons.append(f"[{i}] succeeded")
+                break
+            reasons.append(f"[{i}] failed: {res.reason}")
+
+        if not node.checks:
+            reasons.append("any: no checks declared")
+
+        return VerificationResult(
+            success=ok,
+            elapsed_time=time.monotonic() - start,
+            reason="; ".join(reasons),
+            name=node.name,
+            children=children,
+        )
+
+    def _run_none(
+        self, node: NoneSpec, deadline: float, *, single_shot: bool = False
+    ) -> VerificationResult:
+        """Evaluate members in order, stopping at the first success."""
+        start = time.monotonic()
+        children: list[VerificationResult] = []
+        reasons: list[str] = []
+        ok = True
+
+        for i, child in enumerate(node.checks):
+            if not single_shot and time.monotonic() >= deadline:
+                ok = False
+                self._skip_rest(node.checks, i, "deadline exhausted", children, reasons)
+                break
+            res = self._run(child, deadline, single_shot=single_shot)
+            children.append(res)
+            if res.success:
+                ok = False
+                reasons.append(f"[{i}] unexpectedly succeeded: {res.reason}")
+                break
+            reasons.append(f"[{i}] did not hold, as required")
+
+        return VerificationResult(
+            success=ok,
+            elapsed_time=time.monotonic() - start,
+            reason="; ".join(reasons),
+            name=node.name,
+            children=children,
+        )
+
+    def _run_parallel(
+        self, node: ParallelSpec, deadline: float, *, single_shot: bool = False
+    ) -> VerificationResult:
         """Run children concurrently; each sees the full remaining deadline.
 
         A parallel child still blocked in ``kubectl wait`` / ``poll_until`` when
@@ -196,8 +295,12 @@ class VerifierAgent:
         # ``verify(remaining)`` call, so they cannot linger long.
         ex = ThreadPoolExecutor(max_workers=workers)
         try:
-            futs = {ex.submit(self._run, child, deadline): i for i, child in enumerate(node.checks)}
-            done, _ = futures_wait(futs, timeout=max(0.0, deadline - time.monotonic()))
+            futs = {
+                ex.submit(self._run, child, deadline, single_shot=single_shot): i
+                for i, child in enumerate(node.checks)
+            }
+            wait_timeout = None if single_shot else max(0.0, deadline - time.monotonic())
+            done, _ = futures_wait(futs, timeout=wait_timeout)
             for f, i in futs.items():
                 if f not in done:
                     continue
